@@ -1,0 +1,78 @@
+name: Atualizar EPG
+
+on:
+  schedule:
+    - cron: '17 5,17 * * *'   # 02:17 e 14:17 no horario da Bahia
+  workflow_dispatch:           # botao para rodar na hora
+
+permissions:
+  contents: write
+
+concurrency:
+  group: epg
+
+jobs:
+  epg:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 'lts/*'
+
+      - name: Baixar e instalar a ferramenta
+        run: |
+          git clone --depth 1 https://github.com/iptv-org/epg.git tool
+          cd tool
+          npm install
+
+      - name: Coletar meuguia.tv
+        run: cd tool && npm run grab -- --sites=meuguia.tv --days=2 --output=guias/guide.xml
+
+      - name: Coletar mi.tv
+        run: cd tool && npm run grab -- --channels=sites/mi.tv/mi.tv_br.channels.xml --days=2 --maxConnections=5 --output=guias/mitv.xml
+
+      - name: Juntar os guias
+        run: |
+          cd tool
+          python3 - << 'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          base = ET.parse('guias/guide.xml')
+          extra = ET.parse('guias/mitv.xml').getroot()
+          raiz = base.getroot()
+
+          canais = {c.get('id') for c in raiz.findall('channel')}
+          com_base = {p.get('channel') for p in raiz.findall('programme')}
+          com_extra = {p.get('channel') for p in extra.findall('programme')}
+          print('meuguia:', len(com_base), '| mi.tv:', len(com_extra))
+
+          # Se um dos sites bloquear, mantem o guia anterior publicado
+          if not com_base or len(com_extra) < 200:
+              sys.exit('Coleta incompleta: guia NAO publicado')
+
+          novos = [c for c in extra.findall('channel') if c.get('id') not in canais]
+          pos = len(raiz.findall('channel'))
+          for i, c in enumerate(novos):
+              raiz.insert(pos + i, c)
+
+          for p in extra.findall('programme'):
+              if p.get('channel') not in com_base:
+                  raiz.append(p)
+
+          base.write('guias/final.xml', encoding='utf-8', xml_declaration=True)
+          print('Canais com programacao:', len(com_base | com_extra))
+          PY
+
+      - name: Publicar
+        run: |
+          mkdir saida
+          cp tool/guias/final.xml saida/guide.xml
+          cd saida
+          git init -b guia
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add guide.xml
+          git commit -m "Atualiza guia"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" guia
